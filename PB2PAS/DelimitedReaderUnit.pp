@@ -73,8 +73,13 @@ type
       var AMessage: TMessage): boolean;
   end;
 
+{$IFDEF DARWIN}
 function LZ4_decompress_safe(src: pointer; dst: pointer; compressedSize: integer;
   dstCapacity: integer): integer; cdecl; external 'lz4';
+{$ELSE}
+function LZ4_decompress_safe(src: pointer; dst: pointer; compressedSize: integer;
+  dstCapacity: integer): integer; cdecl; external 'lz4';
+{$ENDIF}
 
 implementation
 

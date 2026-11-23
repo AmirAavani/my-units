@@ -130,11 +130,17 @@ function HashKey(const Key: rawbytestring): cardinal;
 type
   size_t = csize_t;
 
-{$L liblz4.so}
+{$IFDEF DARWIN}
 function LZ4_compress_default(src: pointer; srcSize: size_t; dest: pointer;
   destCapacity: size_t): integer; cdecl; external 'lz4';
 
 function LZ4_compressBound(size: size_t): size_t; cdecl; external 'lz4';
+{$ELSE}
+function LZ4_compress_default(src: pointer; srcSize: size_t; dest: pointer;
+  destCapacity: size_t): integer; cdecl; external 'lz4';
+
+function LZ4_compressBound(size: size_t): size_t; cdecl; external 'lz4';
+{$ENDIF}
 
 implementation
 
