@@ -26,8 +26,13 @@ type
       FFileStream: TFileStream;
       FBufferedStream: TReadBufStream;
       FBufferSize: integer;
+      FFileCompressed: boolean;
 
-      // Reusable streams to avoid allocations in the hot loop
+      FCompBuf: pbyte;
+      FCompCap: integer;
+      FDecompBuf: pbyte;
+      FDecompCap: integer;
+
       FWrapperStream: TMemoryStream;
       FMsgStream: TMemoryStream;
       FProtoReader: TProtoStreamReader;
@@ -35,6 +40,9 @@ type
       function OpenNextFile: boolean;
       procedure CloseCurrentFile;
       function ReadVarint(out Value: uint64): boolean;
+      procedure EnsureBuffer(var Buf: pbyte; var Cap: integer; Needed: integer);
+      function DecompressFrame(SrcPtr: pointer; SrcSize: integer;
+        out DecompSize: integer): boolean;
     public
       constructor Create(AShardIndex: integer; const AShardPath: string;
         ABufferSize: integer);
@@ -60,11 +68,13 @@ type
 
     property ShardReader[Index: integer]: TShardReader read GetShardReader;
 
-    // Reads the next message from a specific shard. Returns False if EOF is reached.
     function ReadMessageFromShard(ShardIndex: integer; var AMessage: TMessage): boolean;
     function ReadMessageFromShard(ShardIndex: integer; out AKey: rawbytestring;
       var AMessage: TMessage): boolean;
   end;
+
+function LZ4_decompress_safe(src: pointer; dst: pointer; compressedSize: integer;
+  dstCapacity: integer): integer; cdecl; external 'lz4';
 
 implementation
 
@@ -80,10 +90,14 @@ begin
   FShardIndex := AShardIndex;
   FShardPath := IncludeTrailingPathDelimiter(AShardPath);
   FBufferSize := ABufferSize;
+  FFileCompressed := False;
+  FCompBuf := nil;
+  FCompCap := 0;
+  FDecompBuf := nil;
+  FDecompCap := 0;
   FFiles := TStringList.Create;
   FCurrentFileIndex := 0;
 
-  // Find all part files in the shard directory
   SearchPath := FShardPath + 'part-*.pb';
   if FindFirst(SearchPath, faAnyFile - faDirectory, SR) = 0 then
   begin
@@ -93,18 +107,19 @@ begin
     FindClose(SR);
   end;
 
-  // Sorting alphabetically guarantees chronological/sequential order
-  // because of the part-<timestamp>-<writerid>-<sequence>.pb naming convention
   FFiles.Sort;
   FWrapperStream := TMemoryStream.Create;
   FMsgStream := TMemoryStream.Create;
   FProtoReader := TProtoStreamReader.Create(FMsgStream, False);
-
 end;
 
 destructor TDelimitedReader.TShardReader.Destroy;
 begin
   CloseCurrentFile;
+  if FCompBuf <> nil then
+    ReallocMem(FCompBuf, 0);
+  if FDecompBuf <> nil then
+    ReallocMem(FDecompBuf, 0);
   FFiles.Free;
   FProtoReader.Free;
   FWrapperStream.Free;
@@ -113,17 +128,73 @@ begin
   inherited Destroy;
 end;
 
+procedure TDelimitedReader.TShardReader.EnsureBuffer(var Buf: pbyte;
+  var Cap: integer; Needed: integer);
+begin
+  if Needed <= Cap then
+    Exit;
+  if Cap = 0 then
+    Cap := 65536;
+  while Cap < Needed do
+    Cap := Cap * 2;
+  ReallocMem(Buf, Cap);
+end;
+
+function TDelimitedReader.TShardReader.DecompressFrame(SrcPtr: pointer;
+  SrcSize: integer; out DecompSize: integer): boolean;
+var
+  TargetCap: integer;
+  Decoded: integer;
+begin
+  Result := False;
+  DecompSize := 0;
+  if SrcSize <= 0 then
+    Exit(True);
+
+  TargetCap := SrcSize * 4;
+  if TargetCap < 65536 then
+    TargetCap := 65536;
+
+  repeat
+    EnsureBuffer(FDecompBuf, FDecompCap, TargetCap);
+    Decoded := LZ4_decompress_safe(SrcPtr, FDecompBuf, SrcSize, FDecompCap);
+    if Decoded >= 0 then
+    begin
+      DecompSize := Decoded;
+      Exit(True);
+    end;
+    TargetCap := FDecompCap * 2;
+  until TargetCap > (1 shl 30);
+
+  raise EStreamException.Create('LZ4 decompression failed or exceeded max buffer size');
+end;
+
 function TDelimitedReader.TShardReader.OpenNextFile: boolean;
+var
+  Magic: array[0..3] of ansichar;
+  BytesRead: integer;
 begin
   CloseCurrentFile;
+  FFileCompressed := False;
 
   if FCurrentFileIndex >= FFiles.Count then
-    Exit(False); // No more files in this shard
+    Exit(False);
 
   FFileStream := TFileStream.Create(FFiles[FCurrentFileIndex],
     fmOpenRead or fmShareDenyWrite);
-  FBufferedStream := TReadBufStream.Create(FFileStream, FBufferSize);
 
+  BytesRead := FFileStream.Read(Magic[0], SizeOf(Magic));
+  if (BytesRead = SizeOf(Magic)) and (Magic[0] = 'L') and (Magic[1] = 'Z') and
+    (Magic[2] = '4') and (Magic[3] = #0) then
+  begin
+    FFileCompressed := True;
+  end
+  else
+  begin
+    FFileStream.Position := 0;
+  end;
+
+  FBufferedStream := TReadBufStream.Create(FFileStream, FBufferSize);
   FBufferedStream.SourceOwner := False;
 
   Inc(FCurrentFileIndex);
@@ -132,18 +203,21 @@ end;
 
 procedure TDelimitedReader.TShardReader.CloseCurrentFile;
 begin
-  // 1. Freeing the buffered stream first
   if Assigned(FBufferedStream) then
     FreeAndNil(FBufferedStream);
 
-  // 2. Safely close and release the underlying file stream handle
   if Assigned(FFileStream) then
     FreeAndNil(FFileStream);
+
+  FFileCompressed := False;
 end;
 
 function TDelimitedReader.TShardReader.ReadMessage(var AMessage: TMessage): boolean;
 var
-  MsgSize: uint64;
+  FrameSize: uint64;
+  PayloadLen: integer;
+  DecompSize: integer;
+  PayloadPtr: pointer;
 begin
   Result := False;
 
@@ -152,22 +226,37 @@ begin
     if not Assigned(FBufferedStream) then
     begin
       if not OpenNextFile then
-        Exit(False); // All files processed
+        Exit(False);
     end;
 
-    // Try to read the Varint size prefix
-    if ReadVarint(MsgSize) then
-      Break // Successfully found a message!
+    if ReadVarint(FrameSize) then
+      Break
     else
-      CloseCurrentFile; // Hit EOF on current file, loop around and open the next one
+      CloseCurrentFile;
   end;
 
+  PayloadLen := integer(FrameSize);
   FMsgStream.Clear;
-  if MsgSize > 0 then
+
+  if PayloadLen > 0 then
   begin
-    FMsgStream.SetSize(MsgSize);
-    if FBufferedStream.Read(FMsgStream.Memory^, MsgSize) < MsgSize then
+    EnsureBuffer(FCompBuf, FCompCap, PayloadLen);
+    if FBufferedStream.Read(FCompBuf^, PayloadLen) < PayloadLen then
       raise EStreamException.Create('Unexpected EOF while reading message payload');
+
+    if FFileCompressed then
+    begin
+      DecompressFrame(FCompBuf, PayloadLen, DecompSize);
+      PayloadPtr := FDecompBuf;
+      FMsgStream.SetSize(DecompSize);
+      if DecompSize > 0 then
+        Move(PayloadPtr^, FMsgStream.Memory^, DecompSize);
+    end
+    else
+    begin
+      FMsgStream.SetSize(PayloadLen);
+      Move(FCompBuf^, FMsgStream.Memory^, PayloadLen);
+    end;
   end;
 
   FMsgStream.Position := 0;
@@ -188,7 +277,7 @@ begin
     if FBufferedStream.Read(B, 1) = 0 then
     begin
       if Shift = 0 then
-        Exit(False) // Clean EOF right between messages
+        Exit(False)
       else
         raise EStreamException.Create(
           'Unexpected EOF while reading varint length prefix');
@@ -243,7 +332,6 @@ begin
       CloseCurrentFile;
   end;
 
-  // 1. Find the next message wrapper size
   while True do
   begin
     if not Assigned(FBufferedStream) then
@@ -258,7 +346,6 @@ begin
       CloseCurrentFile;
   end;
 
-  // 2. Read the entire wrapper block into FWrapperStream
   FWrapperStream.Clear;
   if WrapperSize > 0 then
   begin
@@ -269,7 +356,6 @@ begin
   end;
   FWrapperStream.Position := 0;
 
-  // 3. Parse the Protobuf Wrapper tags
   while FWrapperStream.Position < FWrapperStream.Size do
   begin
     if not ReadVarintFromStream(FWrapperStream, TagInfo) then
@@ -278,7 +364,7 @@ begin
     WireType := TagInfo and 7;
 
     case TagInfo of
-      $0A: // Field 1 (Key): Tag 1, WireType 2 (Length-Delimited)
+      $0A:
       begin
         ReadVarintFromStream(FWrapperStream, FieldLen);
         SetLength(AKey, FieldLen);
@@ -286,7 +372,7 @@ begin
           FWrapperStream.ReadBuffer(AKey[1], FieldLen);
       end;
 
-      $12: // Field 2 (Message): Tag 2, WireType 2 (Length-Delimited)
+      $12:
       begin
         ReadVarintFromStream(FWrapperStream, FieldLen);
         FMsgStream.Clear;
@@ -300,21 +386,6 @@ begin
       else
         WriteLn(Format('TagInfo: %d', [TagInfo]));
         Halt(1);
-        {
-        // Skip unknown fields forwards to ensure forwards-compatibility
-        case WireType of
-          0: ReadVarintFromStream(FWrapperStream, FieldLen); // Varint
-          1: FWrapperStream.Seek(8, soCurrent);              // 64-bit
-          2: // Length-delimited block
-          begin
-            ReadVarintFromStream(FWrapperStream, FieldLen);
-            FWrapperStream.Seek(FieldLen, soCurrent);
-          end;
-          5: FWrapperStream.Seek(4, soCurrent);              // 32-bit
-          else
-            raise EStreamException.Create('Invalid wire type inside wrapper');
-        end;
-        }
     end;
   end;
 
@@ -337,11 +408,9 @@ begin
 
   FPattern := aPattern;
   FBufferSize := ABufferSize;
-  FShards := TShardReaders.Create(True); // Owns instances
+  FShards := TShardReaders.Create(True);
   FShards.Capacity := FPattern.NumShards;
 
-  // Eagerly initialize readers for all shards.
-  // If a shard directory doesn't exist or is empty, it just gets an empty file list.
   for i := 0 to FPattern.NumShards - 1 do
     FShards.Add(TShardReader.Create(i, FPattern.GetShardPath(i), FBufferSize));
 end;
@@ -369,7 +438,6 @@ function TDelimitedReader.ReadMessageFromShard(ShardIndex: integer;
   out AKey: rawbytestring; var AMessage: TMessage): boolean;
 begin
   Result := FShards[ShardIndex].ReadMessage(AKey, AMessage);
-
 end;
 
 end.

@@ -70,6 +70,7 @@ type
   public
     property Next: PLinkedListNode read FNext;
     property Size: integer read GetSize;
+    property Data: TByteArray read FData;
     property TotalSize: integer read GetTotalSize;
     property ByteAt[Index: integer]: byte read GetByteAt;
 

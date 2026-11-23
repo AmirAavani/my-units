@@ -4,9 +4,11 @@ unit DelimitedWriterUnit;
 
 interface
 
+{$modeswitch advancedrecords+}
+
 uses
   Classes, SysUtils, BufStream, PatternUnit, ProtoStreamUnit,
-  ProtoHelperUnit, Generics.Collections, FileSystemUnit;
+  ProtoHelperUnit, Generics.Collections, FileSystemUnit, ctypes;
 
 const
   OneGB = 1000000000;
@@ -22,6 +24,21 @@ type
 
   public
   type
+    { TOptions }
+
+    TOptions = class(TObject)
+    private
+      MaxPartSize: int64;
+      BufferSize: uint32;
+      EnableCompression: boolean;
+
+    public
+      class function Default: TOptions; static;
+      function SetBufferSize(BSize: uint32): TOptions;
+      function SetMaxPartSize(PSize: int64): TOptions;
+      function SetEnableCompression: TOptions;
+      function ReSetEnableCompression: TOptions;
+    end;
 
     { TPartWriter }
     TPartWriter = class(TObject)
@@ -30,8 +47,7 @@ type
       FTimestampStr: string;
       FWriterID: integer;
       FSequence: integer;
-      FMaxPartSize: int64;
-      FBufferSize: integer;
+      FOptions: TOptions;
 
       FFileStream: TFileStream;
       FBufferedStream: TWriteBufStream;
@@ -39,12 +55,21 @@ type
       FProtoWriter: TProtoStreamWriter;
       FBytesWritten: int64;
 
+      FRawBuf: pbyte;
+      FRawCap: integer;
+      FCompBuf: pbyte;
+      FCompCap: integer;
+
       procedure OpenNextPart;
       procedure CloseCurrentPart;
       function GeneratePartPath: string;
+      procedure EnsureBuffer(var Buf: pbyte; var Cap: integer; Needed: integer);
+      procedure CollectNodesToBuffer(RootNode: PLinkedListNode; TotalSize: integer);
+      function WriteVarintToBuf(Value: uint64; var Buf: array of byte;
+        StartIdx: integer): integer;
     public
       constructor Create(const AShardPath, ATimestampStr: string;
-        AWriterID: integer; AMaxPartSize: int64; ABufferSize: integer);
+        AWriterID: integer; Options: TOptions);
       destructor Destroy; override;
 
       function WriteMessage(AMessage: TMessage): boolean;
@@ -65,12 +90,10 @@ type
       FShardIndex: integer;
       FShardPath: string;
       FTimestampStr: string;
-      FMaxPartSize: int64;
-      FBufferSize: integer;
       FPartZeroWriter: TPartWriter;
     public
       constructor Create(AShardIndex: integer; const AShardPath, ATimestampStr: string;
-        AMaxPartSize: int64; ABufferSize: integer);
+        Options: TOptions);
       destructor Destroy; override;
 
       procedure WriteMessage(AMessage: TMessage);
@@ -81,8 +104,7 @@ type
 
   private
     FPattern: TPattern;
-    FMaxPartSize: int64;
-    FBufferSize: integer;
+    FOptions: TOptions;
     FShards: TShardWriters;
     FTimestampStr: string;
     FNextWorkerID: integer;
@@ -90,10 +112,8 @@ type
     function GetShardWriter(Index: integer): TShardWriter;
 
   public
-    constructor Create(aPattern: TPattern; AMaxPartSize: int64 = OneGB;
-      ABufferSize: integer = 65536);
-    constructor Create(const aPattern: string; AMaxPartSize: int64 = OneGB;
-      ABufferSize: integer = 65536);
+    constructor Create(aPattern: TPattern; Options: TOptions = nil);
+    constructor Create(const aPattern: string; Options: TOptions = nil);
     destructor Destroy; override;
 
     property ShardWriter[Index: integer]: TShardWriter read GetShardWriter;
@@ -107,35 +127,54 @@ type
 
 function HashKey(const Key: rawbytestring): cardinal;
 
+type
+  size_t = csize_t;
+
+{$L liblz4.so}
+function LZ4_compress_default(src: pointer; srcSize: size_t; dest: pointer;
+  destCapacity: size_t): integer; cdecl; external 'lz4';
+
+function LZ4_compressBound(size: size_t): size_t; cdecl; external 'lz4';
+
 implementation
 
 { TDelimitedWriter.TPartWriter }
 
 constructor TDelimitedWriter.TPartWriter.Create(const AShardPath, ATimestampStr: string;
-  AWriterID: integer; AMaxPartSize: int64; ABufferSize: integer);
+  AWriterID: integer; Options: TOptions);
 begin
   inherited Create;
   FShardPath := IncludeTrailingPathDelimiter(AShardPath);
   FTimestampStr := ATimestampStr;
   FWriterID := AWriterID;
   FSequence := 0;
-  FMaxPartSize := AMaxPartSize;
-  FBufferSize := ABufferSize;
+  FOptions := Options;
+  FBytesWritten := 0;
+
+  FRawBuf := nil;
+  FRawCap := 0;
+  FCompBuf := nil;
+  FCompCap := 0;
 
   if not DirectoryExists(FShardPath) then
     ForceDirectories(FShardPath);
 
-  OpenNextPart;
+  FTempStream := TProtoStreamWriter.Create(TMemoryStream.Create, True);
+  FProtoWriter := TProtoStreamWriter.Create(nil, False);
 
-  FTempStream := TProtoStreamWriter.Create(TMemoryStream.Create);
-  FProtoWriter := nil;
+  OpenNextPart;
 end;
 
 destructor TDelimitedWriter.TPartWriter.Destroy;
 begin
-  FTempStream.Free;
+  FreeAndNil(FTempStream);
   FreeAndNil(FProtoWriter);
   CloseCurrentPart;
+
+  if FRawBuf <> nil then
+    ReallocMem(FRawBuf, 0);
+  if FCompBuf <> nil then
+    ReallocMem(FCompBuf, 0);
 
   inherited Destroy;
 end;
@@ -148,12 +187,20 @@ begin
 end;
 
 procedure TDelimitedWriter.TPartWriter.OpenNextPart;
+const
+  LZ4Magic: array[0..3] of ansichar = ('L', 'Z', '4', #0);
 begin
   CloseCurrentPart;
   FBytesWritten := 0;
   FFileStream := TFileStream.Create(GeneratePartPath, fmCreate);
-  FBufferedStream := TWriteBufStream.Create(FFileStream, FBufferSize);
+  FBufferedStream := TWriteBufStream.Create(FFileStream, FOptions.BufferSize);
   FBufferedStream.SourceOwner := True;
+
+  if Assigned(FOptions) and FOptions.EnableCompression then
+  begin
+    FBufferedStream.WriteBuffer(LZ4Magic, SizeOf(LZ4Magic));
+    Inc(FBytesWritten, SizeOf(LZ4Magic));
+  end;
 
   if Assigned(FProtoWriter) then
     FProtoWriter.FStream := FBufferedStream;
@@ -167,62 +214,102 @@ begin
     FreeAndNil(FFileStream);
 end;
 
+procedure TDelimitedWriter.TPartWriter.EnsureBuffer(var Buf: pbyte;
+  var Cap: integer; Needed: integer);
+begin
+  if Needed <= Cap then
+    Exit;
+  if Cap = 0 then
+    Cap := 65536;
+  while Cap < Needed do
+    Cap := Cap * 2;
+  ReallocMem(Buf, Cap);
+end;
+
+procedure TDelimitedWriter.TPartWriter.CollectNodesToBuffer(RootNode: PLinkedListNode;
+  TotalSize: integer);
+var
+  Node: PLinkedListNode;
+  Dst: pbyte;
+begin
+  EnsureBuffer(FRawBuf, FRawCap, TotalSize);
+  Dst := FRawBuf;
+  Node := RootNode;
+  while Node <> nil do
+  begin
+    if Node^.Size > 0 then
+    begin
+      Move(Node^.Data[0], Dst^, Node^.Size);
+      Inc(Dst, Node^.Size);
+    end;
+    Node := Node^.Next;
+  end;
+end;
+
+function TDelimitedWriter.TPartWriter.WriteVarintToBuf(Value: uint64;
+  var Buf: array of byte; StartIdx: integer): integer;
+var
+  idx: integer;
+begin
+  idx := StartIdx;
+  while Value >= $80 do
+  begin
+    Buf[idx] := byte((Value and $7F) or $80);
+    Value := Value shr 7;
+    Inc(idx);
+  end;
+  Buf[idx] := byte(Value);
+  Result := (idx - StartIdx) + 1;
+end;
+
 function TDelimitedWriter.TPartWriter.WriteMessage(AMessage: TMessage): boolean;
 var
   VarintBuf: array[0..9] of byte;
   VarintLen: integer;
-  MsgSize: uint64;
-  Value: uint64;
+  RawSize: integer;
+  CompSize: integer;
+  MaxCompSize: integer;
+  WriteLen: integer;
+  WritePtr: pointer;
 begin
   Result := True;
   if AMessage = nil then Exit(False);
 
-  if FBytesWritten >= FMaxPartSize then
+  if (FBufferedStream = nil) or (FBytesWritten >= FOptions.MaxPartSize) then
     OpenNextPart;
 
-  FProtoWriter.Clear;
-  AMessage.EncodeToProto(FProtoWriter);
+  FTempStream.Clear;
+  AMessage.EncodeToProto(FTempStream);
+  RawSize := FTempStream.Size;
 
-  MsgSize := FProtoWriter.Size;
+  CollectNodesToBuffer(FTempStream.Root, RawSize);
 
-  // Build varint size prefix
-  VarintLen := 0;
-  Value := MsgSize;
-  while Value >= $80 do
+  if FOptions.EnableCompression and (RawSize > 0) then
   begin
-    VarintBuf[VarintLen] := byte((Value and $7F) or $80);
-    Value := Value shr 7;
-    Inc(VarintLen);
+    MaxCompSize := LZ4_compressBound(RawSize);
+    EnsureBuffer(FCompBuf, FCompCap, MaxCompSize);
+    CompSize := LZ4_compress_default(FRawBuf, RawSize, FCompBuf, MaxCompSize);
+    if CompSize <= 0 then
+      Exit(False);
+    WritePtr := FCompBuf;
+    WriteLen := CompSize;
+  end
+  else
+  begin
+    WritePtr := FRawBuf;
+    WriteLen := RawSize;
   end;
-  VarintBuf[VarintLen] := byte(Value);
-  Inc(VarintLen);
 
-  // Write length prefix and flush proto nodes directly to the buffer stream
+  VarintLen := WriteVarintToBuf(uint64(WriteLen), VarintBuf, 0);
   FBufferedStream.WriteBuffer(VarintBuf, VarintLen);
-  FProtoWriter.WriteToStream;
+  if WriteLen > 0 then
+    FBufferedStream.WriteBuffer(WritePtr^, WriteLen);
 
-  Inc(FBytesWritten, VarintLen + MsgSize);
+  Inc(FBytesWritten, VarintLen + WriteLen);
 end;
 
 function TDelimitedWriter.TPartWriter.WriteMessage(const AKey: rawbytestring;
   AMessage: TMessage): boolean;
-
-  function WriteVarintToBuf(Value: uint64; var Buf: array of byte;
-    StartIdx: integer): integer;
-  var
-    idx: integer;
-  begin
-    idx := StartIdx;
-    while Value >= $80 do
-    begin
-      Buf[idx] := byte((Value and $7F) or $80);
-      Value := Value shr 7;
-      Inc(idx);
-    end;
-    Buf[idx] := byte(Value);
-    Result := (idx - StartIdx) + 1;
-  end;
-
 var
   TotalPayloadSize: uint64;
   HeaderBuf: array[0..15] of byte;
@@ -231,7 +318,7 @@ begin
   Result := True;
   if AMessage = nil then Exit(False);
 
-  if FBytesWritten >= FMaxPartSize then
+  if (FBufferedStream = nil) or (FBytesWritten >= FOptions.MaxPartSize) then
     OpenNextPart;
 
   FTempStream.Clear;
@@ -265,19 +352,16 @@ end;
 { TDelimitedWriter.TShardWriter }
 
 constructor TDelimitedWriter.TShardWriter.Create(AShardIndex: integer;
-  const AShardPath, ATimestampStr: string; AMaxPartSize: int64; ABufferSize: integer);
+  const AShardPath, ATimestampStr: string; Options: TOptions);
 begin
   inherited Create;
 
   FShardIndex := AShardIndex;
   FShardPath := AShardPath;
   FTimestampStr := ATimestampStr;
-  FMaxPartSize := AMaxPartSize;
-  FBufferSize := ABufferSize;
   FileSystemUnit.MustCreateDir(AShardPath);
 
-  FPartZeroWriter := TPartWriter.Create(FShardPath, FTimestampStr,
-    0, FMaxPartSize, FBufferSize);
+  FPartZeroWriter := TPartWriter.Create(FShardPath, FTimestampStr, 0, Options);
 end;
 
 destructor TDelimitedWriter.TShardWriter.Destroy;
@@ -299,16 +383,17 @@ end;
 
 { TDelimitedWriter }
 
-constructor TDelimitedWriter.Create(aPattern: TPattern; AMaxPartSize: int64;
-  ABufferSize: integer);
+constructor TDelimitedWriter.Create(aPattern: TPattern; Options: TOptions);
 var
   i: integer;
 begin
   inherited Create;
 
+  if Options = nil then
+    Options := TOptions.Default;
+
   FPattern := aPattern;
-  FMaxPartSize := AMaxPartSize;
-  FBufferSize := ABufferSize;
+  FOptions := Options;
   FShards := TShardWriters.Create(True);
   FTimestampStr := FormatDateTime('yyyymmddhhnnss', Now);
   FNextWorkerID := 0;
@@ -316,19 +401,19 @@ begin
 
   for i := 0 to FPattern.NumShards - 1 do
     FShards.Add(TShardWriter.Create(i, FPattern.GetShardPath(i),
-      FTimestampStr, FMaxPartSize, FBufferSize));
+      FTimestampStr, FOptions));
 end;
 
-constructor TDelimitedWriter.Create(const aPattern: string;
-  AMaxPartSize: int64; ABufferSize: integer);
+constructor TDelimitedWriter.Create(const aPattern: string; Options: TOptions);
 begin
-  Create(TPattern.Create(aPattern), AMaxPartSize, ABufferSize);
+  Create(TPattern.Create(aPattern), Options);
 end;
 
 destructor TDelimitedWriter.Destroy;
 begin
   FShards.Free;
   FPattern.Free;
+  FOptions.Free;
 
   inherited Destroy;
 end;
@@ -367,7 +452,7 @@ begin
 
   for i := 0 to FPattern.NumShards - 1 do
     Result.Add(TPartWriter.Create(FPattern.GetShardPath(i), FTimestampStr,
-      WorkerID, FMaxPartSize, FBufferSize));
+      WorkerID, FOptions));
 end;
 
 procedure TDelimitedWriter.WriteMessage(ShardIndex: integer; AMessage: TMessage);
@@ -385,6 +470,40 @@ begin
 
   TargetShard := HashKey(AKey) mod cardinal(FShards.Count);
   Result := GetShardWriter(TargetShard).WriteMessage(AKey, AMessage);
+end;
+
+{ TDelimitedWriter.TOptions }
+
+class function TDelimitedWriter.TOptions.Default: TOptions;
+begin
+  Result := TOptions.Create;
+  Result.EnableCompression := False;
+  Result.BufferSize := 65536;
+  Result.MaxPartSize := OneGB;
+end;
+
+function TDelimitedWriter.TOptions.SetBufferSize(BSize: uint32): TOptions;
+begin
+  Self.BufferSize := BSize;
+  Result := Self;
+end;
+
+function TDelimitedWriter.TOptions.SetMaxPartSize(PSize: int64): TOptions;
+begin
+  Self.MaxPartSize := PSize;
+  Result := Self;
+end;
+
+function TDelimitedWriter.TOptions.SetEnableCompression: TOptions;
+begin
+  Self.EnableCompression := True;
+  Result := Self;
+end;
+
+function TDelimitedWriter.TOptions.ReSetEnableCompression: TOptions;
+begin
+  Self.EnableCompression := False;
+  Result := Self;
 end;
 
 end.
