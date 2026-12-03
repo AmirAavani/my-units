@@ -432,16 +432,66 @@ begin
 end;
 
 function HashKey(const Key: rawbytestring): cardinal;
+const
+  c1 = uint32($cc9e2d51);
+  c2 = uint32($1b873593);
 var
-  PCh: pchar;
+  H, K: uint32;
+  BlockCount, I, Len: integer;
+  P: pbyte;
 begin
-  Result := 5381;
-  PCh := @Key[1];
-  while PCh^ <> #0 do
+  Len := Length(Key);
+  if Len = 0 then Exit(0);
+
+  H := 0;
+  BlockCount := Len shr 2;
+  P := @Key[1];
+
+  for I := 0 to BlockCount - 1 do
   begin
-    Result := ((Result shl 5) + Result) xor Ord(PCh^);
-    Inc(PCh);
+    K := PUInt32(P)^;
+    K := K * c1;
+    K := (K shl 15) or (K shr 17);
+    K := K * c2;
+
+    H := H xor K;
+    H := (H shl 13) or (H shr 19);
+    H := H * 5 + uint32($e6546b64);
+    Inc(P, 4);
   end;
+
+  K := 0;
+  case (Len and 3) of
+    3: begin
+      K := K xor (uint32(P[2]) shl 16);
+      K := K xor (uint32(P[1]) shl 8);
+      K := K xor uint32(P[0]);
+    end;
+    2: begin
+      K := K xor (uint32(P[1]) shl 8);
+      K := K xor uint32(P[0]);
+    end;
+    1: begin
+      K := K xor uint32(P[0]);
+    end;
+  end;
+
+  if (Len and 3) <> 0 then
+  begin
+    K := K * c1;
+    K := (K shl 15) or (K shr 17);
+    K := K * c2;
+    H := H xor K;
+  end;
+
+  H := H xor uint32(Len);
+  H := H xor (H shr 16);
+  H := H * uint32($85ebca6b);
+  H := H xor (H shr 13);
+  H := H * uint32($c2b2ae35);
+  H := H xor (H shr 16);
+
+  Result := H;
 end;
 
 function TDelimitedWriter.GetShardWriters: TShardWriters;
