@@ -331,11 +331,7 @@ begin
   AKey := '';
   Result := False;
 
-  if Assigned(FBufferedStream) then
-  begin
-    if FBufferedStream.Position >= FBufferedStream.Size then
-      CloseCurrentFile;
-  end;
+
 
   while True do
   begin
@@ -394,11 +390,7 @@ begin
     end;
   end;
 
-  if Assigned(FBufferedStream) then
-  begin
-    if FBufferedStream.Position >= FBufferedStream.Size then
-      CloseCurrentFile;
-  end;
+
 
   Result := True;
 end;
