@@ -331,8 +331,6 @@ begin
   AKey := '';
   Result := False;
 
-
-
   while True do
   begin
     if not Assigned(FBufferedStream) then
