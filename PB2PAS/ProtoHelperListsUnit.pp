@@ -18,7 +18,7 @@ type
     function GetCount: SizeInt; override;
 
   public
-    property Count: SizeInt read GetCount;  // Redeclare to use overridden getter
+    property Count: SizeInt read GetCount;
 
     destructor Destroy; override;
 

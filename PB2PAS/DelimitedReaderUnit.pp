@@ -9,51 +9,53 @@ uses
   PatternUnit, ProtoHelperUnit, ProtoStreamUnit;
 
 type
+  { TShardReader }
+  TShardReader = class(TObject)
+  private
+    FShardIndex: integer;
+    FShardPath: string;
+    FFiles: TStringList;
+    FCurrentFileIndex: integer;
 
-  { TDelimitedReader }
-  generic TDelimitedReader<TMessage: TBaseMessage> = class(TObject)
+    FFileStream: TFileStream;
+    FBufferedStream: TReadBufStream;
+    FBufferSize: integer;
+    FFileCompressed: boolean;
+
+    FCompBuf: pbyte;
+    FCompCap: integer;
+    FDecompBuf: pbyte;
+    FDecompCap: integer;
+
+    FWrapperStream: TMemoryStream;
+    FMsgStream: TMemoryStream;
+    FProtoReader: TProtoStreamReader;
+
+    function OpenNextFile: boolean;
+    procedure CloseCurrentFile;
+    function ReadVarint(out Value: uint64): boolean;
+    procedure EnsureBuffer(var Buf: pbyte; var Cap: integer; Needed: integer);
+    function DecompressFrame(SrcPtr: pointer; SrcSize: integer;
+      out DecompSize: integer): boolean;
   public
-  type
+    constructor Create(AShardIndex: integer; const AShardPath: string;
+      ABufferSize: integer);
+    destructor Destroy; override;
 
-    { TShardReader }
-    TShardReader = class(TObject)
-    private
-      FShardIndex: integer;
-      FShardPath: string;
-      FFiles: TStringList;
-      FCurrentFileIndex: integer;
+    { Raw reads }
+    function ReadRawMessage(out AKey: rawbytestring;
+      out ARawValue: rawbytestring): boolean;
+    function ReadRawMessage(out ARawValue: rawbytestring): boolean;
 
-      FFileStream: TFileStream;
-      FBufferedStream: TReadBufStream;
-      FBufferSize: integer;
-      FFileCompressed: boolean;
+    { Object reads }
+    function ReadMessage(AMessage: TBaseMessage): boolean;
+    function ReadMessage(out AKey: rawbytestring; AMessage: TBaseMessage): boolean;
+  end;
 
-      FCompBuf: pbyte;
-      FCompCap: integer;
-      FDecompBuf: pbyte;
-      FDecompCap: integer;
+  TShardReaders = specialize TFastObjectList<TShardReader>;
 
-      FWrapperStream: TMemoryStream;
-      FMsgStream: TMemoryStream;
-      FProtoReader: TProtoStreamReader;
-
-      function OpenNextFile: boolean;
-      procedure CloseCurrentFile;
-      function ReadVarint(out Value: uint64): boolean;
-      procedure EnsureBuffer(var Buf: pbyte; var Cap: integer; Needed: integer);
-      function DecompressFrame(SrcPtr: pointer; SrcSize: integer;
-        out DecompSize: integer): boolean;
-    public
-      constructor Create(AShardIndex: integer; const AShardPath: string;
-        ABufferSize: integer);
-      destructor Destroy; override;
-
-      function ReadMessage(var AMessage: TMessage): boolean;
-      function ReadMessage(out AKey: rawbytestring; var AMessage: TMessage): boolean;
-    end;
-
-    TShardReaders = specialize TFastObjectList<TShardReader>;
-
+  { TDelimitedByteReader }
+  TDelimitedByteReader = class(TObject)
   private
     FPattern: TPattern;
     FBufferSize: integer;
@@ -61,16 +63,34 @@ type
 
     function GetShardReader(Index: integer): TShardReader;
   public
-    property Shards: TShardReaders read FShards;
-
     constructor Create(aPattern: TPattern; ABufferSize: integer = 65536);
     destructor Destroy; override;
 
+    property Shards: TShardReaders read FShards;
     property ShardReader[Index: integer]: TShardReader read GetShardReader;
+
+    function ReadRawMessageFromShard(ShardIndex: integer; out AKey: rawbytestring;
+      out ARawValue: rawbytestring): boolean;
+    function ReadRawMessageFromShard(ShardIndex: integer;
+      out ARawValue: rawbytestring): boolean;
+  end;
+
+  { TDelimitedReader }
+  generic TDelimitedReader<TMessage: TBaseMessage> = class(TObject)
+  private
+    FByteReader: TDelimitedByteReader;
+    function GetShards: TShardReaders;
+    function GetShardReader(Index: integer): TShardReader;
+  public
+    constructor Create(aPattern: TPattern; ABufferSize: integer = 65536);
+    destructor Destroy; override;
 
     function ReadMessageFromShard(ShardIndex: integer; var AMessage: TMessage): boolean;
     function ReadMessageFromShard(ShardIndex: integer; out AKey: rawbytestring;
       var AMessage: TMessage): boolean;
+
+    property Shards: TShardReaders read GetShards;
+    property ShardReader[Index: integer]: TShardReader read GetShardReader;
   end;
 
 {$IFDEF DARWIN}
@@ -83,10 +103,10 @@ function LZ4_decompress_safe(src: pointer; dst: pointer; compressedSize: integer
 
 implementation
 
-{ TDelimitedReader.TShardReader }
+{ TShardReader }
 
-constructor TDelimitedReader.TShardReader.Create(AShardIndex: integer;
-  const AShardPath: string; ABufferSize: integer);
+constructor TShardReader.Create(AShardIndex: integer; const AShardPath: string;
+  ABufferSize: integer);
 var
   SR: TSearchRec;
   SearchPath: string;
@@ -118,7 +138,7 @@ begin
   FProtoReader := TProtoStreamReader.Create(FMsgStream, False);
 end;
 
-destructor TDelimitedReader.TShardReader.Destroy;
+destructor TShardReader.Destroy;
 begin
   CloseCurrentFile;
   if FCompBuf <> nil then
@@ -133,8 +153,7 @@ begin
   inherited Destroy;
 end;
 
-procedure TDelimitedReader.TShardReader.EnsureBuffer(var Buf: pbyte;
-  var Cap: integer; Needed: integer);
+procedure TShardReader.EnsureBuffer(var Buf: pbyte; var Cap: integer; Needed: integer);
 begin
   if Needed <= Cap then
     Exit;
@@ -145,8 +164,8 @@ begin
   ReallocMem(Buf, Cap);
 end;
 
-function TDelimitedReader.TShardReader.DecompressFrame(SrcPtr: pointer;
-  SrcSize: integer; out DecompSize: integer): boolean;
+function TShardReader.DecompressFrame(SrcPtr: pointer; SrcSize: integer;
+  out DecompSize: integer): boolean;
 var
   TargetCap: integer;
   Decoded: integer;
@@ -174,7 +193,7 @@ begin
   raise EStreamException.Create('LZ4 decompression failed or exceeded max buffer size');
 end;
 
-function TDelimitedReader.TShardReader.OpenNextFile: boolean;
+function TShardReader.OpenNextFile: boolean;
 var
   Magic: array[0..3] of ansichar;
   BytesRead: integer;
@@ -206,7 +225,7 @@ begin
   Result := True;
 end;
 
-procedure TDelimitedReader.TShardReader.CloseCurrentFile;
+procedure TShardReader.CloseCurrentFile;
 begin
   if Assigned(FBufferedStream) then
     FreeAndNil(FBufferedStream);
@@ -217,58 +236,7 @@ begin
   FFileCompressed := False;
 end;
 
-function TDelimitedReader.TShardReader.ReadMessage(var AMessage: TMessage): boolean;
-var
-  FrameSize: uint64;
-  PayloadLen: integer;
-  DecompSize: integer;
-  PayloadPtr: pointer;
-begin
-  Result := False;
-
-  while True do
-  begin
-    if not Assigned(FBufferedStream) then
-    begin
-      if not OpenNextFile then
-        Exit(False);
-    end;
-
-    if ReadVarint(FrameSize) then
-      Break
-    else
-      CloseCurrentFile;
-  end;
-
-  PayloadLen := integer(FrameSize);
-  FMsgStream.Clear;
-
-  if PayloadLen > 0 then
-  begin
-    EnsureBuffer(FCompBuf, FCompCap, PayloadLen);
-    if FBufferedStream.Read(FCompBuf^, PayloadLen) < PayloadLen then
-      raise EStreamException.Create('Unexpected EOF while reading message payload');
-
-    if FFileCompressed then
-    begin
-      DecompressFrame(FCompBuf, PayloadLen, DecompSize);
-      PayloadPtr := FDecompBuf;
-      FMsgStream.SetSize(DecompSize);
-      if DecompSize > 0 then
-        Move(PayloadPtr^, FMsgStream.Memory^, DecompSize);
-    end
-    else
-    begin
-      FMsgStream.SetSize(PayloadLen);
-      Move(FCompBuf^, FMsgStream.Memory^, PayloadLen);
-    end;
-  end;
-
-  FMsgStream.Position := 0;
-  Result := AMessage.DecodeFromProto(FProtoReader, FMsgStream.Size);
-end;
-
-function TDelimitedReader.TShardReader.ReadVarint(out Value: uint64): boolean;
+function TShardReader.ReadVarint(out Value: uint64): boolean;
 var
   B: byte;
   Shift: integer;
@@ -279,6 +247,12 @@ begin
 
   while True do
   begin
+    if not Assigned(FBufferedStream) then
+    begin
+      if not OpenNextFile then
+        Exit(False);
+    end;
+
     if FBufferedStream.Read(B, 1) = 0 then
     begin
       if Shift = 0 then
@@ -300,35 +274,17 @@ begin
   Result := True;
 end;
 
-function TDelimitedReader.TShardReader.ReadMessage(out AKey: rawbytestring;
-  var AMessage: TMessage): boolean;
-
-  function ReadVarintFromStream(Stream: TStream; out Value: uint64): boolean;
-  var
-    B: byte;
-    Shift: integer;
-  begin
-    Value := 0;
-    Shift := 0;
-    Result := False;
-
-    while Stream.Read(B, 1) = 1 do
-    begin
-      Value := Value or (uint64(B and $7F) shl Shift);
-      if (B and $80) = 0 then Exit(True);
-
-      Inc(Shift, 7);
-      if Shift >= 64 then
-        raise EStreamException.Create('Malformed varint: exceeds 64 bits');
-    end;
-  end;
-
+function TShardReader.ReadRawMessage(out AKey: rawbytestring;
+  out ARawValue: rawbytestring): boolean;
 var
   WrapperSize, FieldLen: uint64;
   TagInfo: uint64;
-  WireType: integer;
+  B, FB: byte;
+  Shift, FS: integer;
+  Val, FLen: uint64;
 begin
   AKey := '';
+  ARawValue := '';
   Result := False;
 
   while True do
@@ -357,15 +313,28 @@ begin
 
   while FWrapperStream.Position < FWrapperStream.Size do
   begin
-    if not ReadVarintFromStream(FWrapperStream, TagInfo) then
-      Break;
-
-    WireType := TagInfo and 7;
+    Val := 0;
+    Shift := 0;
+    while FWrapperStream.Read(B, 1) = 1 do
+    begin
+      Val := Val or (uint64(B and $7F) shl Shift);
+      if (B and $80) = 0 then Break;
+      Inc(Shift, 7);
+    end;
+    TagInfo := Val;
 
     case TagInfo of
       $0A:
       begin
-        ReadVarintFromStream(FWrapperStream, FieldLen);
+        FLen := 0;
+        FS := 0;
+        while FWrapperStream.Read(FB, 1) = 1 do
+        begin
+          FLen := FLen or (uint64(FB and $7F) shl FS);
+          if (FB and $80) = 0 then Break;
+          Inc(FS, 7);
+        end;
+        FieldLen := FLen;
         SetLength(AKey, FieldLen);
         if FieldLen > 0 then
           FWrapperStream.ReadBuffer(AKey[1], FieldLen);
@@ -373,34 +342,75 @@ begin
 
       $12:
       begin
-        ReadVarintFromStream(FWrapperStream, FieldLen);
-        FMsgStream.Clear;
-        FMsgStream.SetSize(FieldLen);
+        FLen := 0;
+        FS := 0;
+        while FWrapperStream.Read(FB, 1) = 1 do
+        begin
+          FLen := FLen or (uint64(FB and $7F) shl FS);
+          if (FB and $80) = 0 then Break;
+          Inc(FS, 7);
+        end;
+        FieldLen := FLen;
+        SetLength(ARawValue, FieldLen);
         if FieldLen > 0 then
-          FWrapperStream.ReadBuffer(FMsgStream.Memory^, FieldLen);
-        FMsgStream.Position := 0;
-
-        AMessage.DecodeFromProto(FProtoReader, FieldLen);
+          FWrapperStream.ReadBuffer(ARawValue[1], FieldLen);
+        Result := True;
       end;
       else
-        WriteLn(Format('TagInfo: %d', [TagInfo]));
-        Halt(1);
+        raise EStreamException.Create('Unexpected tag in wrapper');
     end;
   end;
-
-
-
-  Result := True;
 end;
 
-{ TDelimitedReader }
+function TShardReader.ReadRawMessage(out ARawValue: rawbytestring): boolean;
+var
+  K: rawbytestring;
+begin
+  Result := ReadRawMessage(K, ARawValue);
+end;
 
-constructor TDelimitedReader.Create(aPattern: TPattern; ABufferSize: integer);
+function TShardReader.ReadMessage(AMessage: TBaseMessage): boolean;
+var
+  K, V: rawbytestring;
+begin
+  if ReadRawMessage(K, V) then
+  begin
+    FMsgStream.Clear;
+    FMsgStream.SetSize(Length(V));
+    if Length(V) > 0 then
+      Move(V[1], FMsgStream.Memory^, Length(V));
+    FMsgStream.Position := 0;
+    Result := AMessage.DecodeFromProto(FProtoReader, FMsgStream.Size);
+  end
+  else
+    Result := False;
+end;
+
+function TShardReader.ReadMessage(out AKey: rawbytestring;
+  AMessage: TBaseMessage): boolean;
+var
+  V: rawbytestring;
+begin
+  if ReadRawMessage(AKey, V) then
+  begin
+    FMsgStream.Clear;
+    FMsgStream.SetSize(Length(V));
+    if Length(V) > 0 then
+      Move(V[1], FMsgStream.Memory^, Length(V));
+    FMsgStream.Position := 0;
+    Result := AMessage.DecodeFromProto(FProtoReader, FMsgStream.Size);
+  end
+  else
+    Result := False;
+end;
+
+{ TDelimitedByteReader }
+
+constructor TDelimitedByteReader.Create(aPattern: TPattern; ABufferSize: integer);
 var
   i: integer;
 begin
   inherited Create;
-
   FPattern := aPattern;
   FBufferSize := ABufferSize;
   FShards := TShardReaders.Create(True);
@@ -410,29 +420,66 @@ begin
     FShards.Add(TShardReader.Create(i, FPattern.GetShardPath(i), FBufferSize));
 end;
 
-destructor TDelimitedReader.Destroy;
+destructor TDelimitedByteReader.Destroy;
 begin
   FPattern.Free;
   FShards.Free;
-
   inherited Destroy;
 end;
 
-function TDelimitedReader.GetShardReader(Index: integer): TShardReader;
+function TDelimitedByteReader.GetShardReader(Index: integer): TShardReader;
 begin
   Result := FShards[Index];
+end;
+
+function TDelimitedByteReader.ReadRawMessageFromShard(ShardIndex: integer;
+  out AKey: rawbytestring; out ARawValue: rawbytestring): boolean;
+begin
+  Result := FShards[ShardIndex].ReadRawMessage(AKey, ARawValue);
+end;
+
+function TDelimitedByteReader.ReadRawMessageFromShard(ShardIndex: integer;
+  out ARawValue: rawbytestring): boolean;
+var
+  K: rawbytestring;
+begin
+  Result := FShards[ShardIndex].ReadRawMessage(K, ARawValue);
+end;
+
+{ TDelimitedReader }
+
+constructor TDelimitedReader.Create(aPattern: TPattern; ABufferSize: integer);
+begin
+  inherited Create;
+  FByteReader := TDelimitedByteReader.Create(aPattern, ABufferSize);
+end;
+
+destructor TDelimitedReader.Destroy;
+begin
+  FByteReader.Free;
+  inherited Destroy;
 end;
 
 function TDelimitedReader.ReadMessageFromShard(ShardIndex: integer;
   var AMessage: TMessage): boolean;
 begin
-  Result := FShards[ShardIndex].ReadMessage(AMessage);
+  Result := FByteReader.ShardReader[ShardIndex].ReadMessage(AMessage);
 end;
 
 function TDelimitedReader.ReadMessageFromShard(ShardIndex: integer;
   out AKey: rawbytestring; var AMessage: TMessage): boolean;
 begin
-  Result := FShards[ShardIndex].ReadMessage(AKey, AMessage);
+  Result := FByteReader.ShardReader[ShardIndex].ReadMessage(AKey, AMessage);
+end;
+
+function TDelimitedReader.GetShards: TShardReaders;
+begin
+  Result := FByteReader.Shards;
+end;
+
+function TDelimitedReader.GetShardReader(Index: integer): TShardReader;
+begin
+  Result := FByteReader.ShardReader[Index];
 end;
 
 end.

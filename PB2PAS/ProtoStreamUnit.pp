@@ -88,7 +88,7 @@ type
   private
     FNodePool: TNodePool;
 
-  protected
+  public
     FStream: TStream;
     FRoot: PLinkedListNode;
     FCurrentNode: PLinkedListNode;
