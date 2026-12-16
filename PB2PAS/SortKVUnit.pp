@@ -18,6 +18,8 @@ type
     Writer: TDelimitedByteWriter;
     CompareKey: TCompareKeyFunc;
     ShardIndex: integer;
+    RunPath: string;
+    MaxRunBytes: int64;
   end;
 
   {
@@ -39,6 +41,12 @@ type
 
   function CompareRawBytes(const KeyA, KeyB: rawbytestring): integer;
 implementation
+
+uses
+  FileSystemUnit, PathHelperUnit, PatternUnit;
+
+const
+  DefaultMaxRunBytes = 256 * 1024 * 1024;
 
 function CompareRawBytes(const KeyA, KeyB: rawbytestring): integer;
 var
@@ -104,64 +112,146 @@ begin
   QuickSortKV(Arr, RightIt + 1, R, CmpKey);
 end;
 
+procedure DeleteTreeRecursive(const Path: string);
+var
+  SR: TSearchRec;
+  Entry: string;
+begin
+  if FindFirst(IncludeTrailingPathDelimiter(Path) + '*', faAnyFile, SR) = 0 then
+  begin
+    repeat
+      if (SR.Name <> '.') and (SR.Name <> '..') then
+      begin
+        Entry := IncludeTrailingPathDelimiter(Path) + SR.Name;
+        if (SR.Attr and faDirectory) <> 0 then
+        begin
+          DeleteTreeRecursive(Entry);
+          RemoveDir(Entry);
+        end
+        else
+          DeleteFile(Entry);
+      end;
+    until FindNext(SR) <> 0;
+    FindClose(SR);
+  end;
+  RemoveDir(Path);
+end;
+
+procedure FlushRun(const RunDir: string; RunIndex: integer;
+  Arr: array of TKVSorter; Count: integer; CmpKey: TCompareKeyFunc);
+var
+  i: integer;
+  W: TDelimitedByteWriter;
+begin
+  if Count <= 0 then
+    Exit;
+
+  QuickSortKV(Arr, 0, Count - 1, CmpKey);
+
+  W := TDelimitedByteWriter.Create(
+    JoinPath(RunDir, Format('run-%.6d@1', [RunIndex])));
+  try
+    for i := 0 to Count - 1 do
+      W.WriteRawMessage(0, Arr[i].Key, Arr[i].Value);
+  finally
+    W.Free;
+  end;
+end;
+
 procedure SortOneShard(Params: TSortingParams);
 var
-  Sorters: array of array of TKVSorter;
-  Counts: array[0..255] of integer;
-  Caps: array[0..255] of integer;
+  RunDir: string;
   Key, Value: rawbytestring;
-  i, j, bucketIdx: integer;
+  Arr: array of TKVSorter;
+  Cap, Idx, r, RunCount, Best: integer;
+  RunBytes, MaxBytes: int64;
+  Readers: array of TDelimitedByteReader;
+  Active: array of boolean;
+  CurKey, CurVal: array of rawbytestring;
 begin
-  WriteLn('Sorting shard... Reader shards count: ', Params.Reader.Shards.Count);
-  { Initialize buckets }
-  FillChar(Counts, SizeOf(Counts), 0);
-  SetLength(Sorters, 256);
-  for i := 0 to 255 do
-  begin
-    Caps[i] := 1024;
-    SetLength(Sorters[i], 1024);
-  end;
+  WriteLn('Sorting shard ', Params.ShardIndex, ' externally...');
 
-  { Reset bucket counts for the new physical shard, but keep capacities }
-  FillChar(Counts, SizeOf(Counts), 0);
+  MaxBytes := Params.MaxRunBytes;
+  if MaxBytes <= 0 then
+    MaxBytes := DefaultMaxRunBytes;
+
+  RunDir := JoinPath(Params.RunPath, IntToStr(Params.ShardIndex));
+  DeleteTreeRecursive(RunDir);
+  MustCreateDir(RunDir);
+
+  RunCount := 0;
+  SetLength(Arr, 65536);
+  Cap := 65536;
+  Idx := 0;
+  RunBytes := 0;
 
   while Params.Reader.ReadRawMessageFromShard(Params.ShardIndex, Key, Value) do
   begin
-    { Determine bucket based on the first byte of the key }
-    if Length(Key) > 0 then
-      bucketIdx := Ord(Key[1])
-    else
-      bucketIdx := 0;
-
-    { Exponential growth for the specific bucket }
-    if Counts[bucketIdx] >= Caps[bucketIdx] then
+    if Idx >= Cap then
     begin
-      Caps[bucketIdx] := Caps[bucketIdx] * 2;
-      SetLength(Sorters[bucketIdx], Caps[bucketIdx]);
+      Cap := Cap * 2;
+      SetLength(Arr, Cap);
     end;
 
-    Sorters[bucketIdx][Counts[bucketIdx]].Key := Key;
-    Sorters[bucketIdx][Counts[bucketIdx]].Value := Value;
-    Inc(Counts[bucketIdx]);
+    Arr[Idx].Key := Key;
+    Arr[Idx].Value := Value;
+    Inc(Idx);
+    Inc(RunBytes, Length(Key) + Length(Value) + SizeOf(TKVSorter));
+
+    if RunBytes >= MaxBytes then
+    begin
+      FlushRun(RunDir, RunCount, Arr, Idx, Params.CompareKey);
+      Inc(RunCount);
+      Idx := 0;
+      RunBytes := 0;
+    end;
   end;
 
-  { Sort and write each bucket in order }
-  for i := 0 to 255 do
+  FlushRun(RunDir, RunCount, Arr, Idx, Params.CompareKey);
+  if Idx > 0 then
+    Inc(RunCount);
+
+  if RunCount > 0 then
   begin
-    if Counts[i] > 0 then
+    SetLength(Readers, RunCount);
+    SetLength(Active, RunCount);
+    SetLength(CurKey, RunCount);
+    SetLength(CurVal, RunCount);
+
+    for r := 0 to RunCount - 1 do
     begin
-      SetLength(Sorters[i], Counts[i]);
-      QuickSortKV(Sorters[i], 0, Counts[i] - 1, Params.CompareKey);
-      for j := 0 to Counts[i] - 1 do
-      begin
-        { Since Writer is configured for this specific part, ShardIndex is 0 }
-        Params.Writer.WriteRawMessage(Params.ShardIndex, Sorters[i][j].Key,
-          Sorters[i][j].Value);
-      end;
+      Readers[r] := TDelimitedByteReader.Create(TPattern.Create(
+        JoinPath(RunDir, Format('run-%.6d@1', [r]))));
+      Active[r] := Readers[r].ReadRawMessageFromShard(0, CurKey[r], CurVal[r]);
     end;
+
+    while True do
+    begin
+      Best := -1;
+      for r := 0 to RunCount - 1 do
+        if Active[r] then
+        begin
+          if (Best < 0) or (Params.CompareKey(CurKey[r], CurKey[Best]) < 0) then
+            Best := r;
+        end;
+
+      if Best < 0 then
+        Break;
+
+      Params.Writer.WriteRawMessage(Params.ShardIndex,
+        CurKey[Best], CurVal[Best]);
+
+      Active[Best] :=
+        Readers[Best].ReadRawMessageFromShard(0, CurKey[Best], CurVal[Best]);
+    end;
+
+    for r := 0 to RunCount - 1 do
+      Readers[r].Free;
   end;
 
-  WriteLn('Sorting shard completed.');
+  DeleteTreeRecursive(RunDir);
+  SetLength(Arr, 0);
+  WriteLn('Sorting shard ', Params.ShardIndex, ' completed.');
 end;
 
 
