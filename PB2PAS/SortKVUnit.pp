@@ -43,7 +43,7 @@ type
 implementation
 
 uses
-  FileSystemUnit, PathHelperUnit, PatternUnit;
+  FileSystemUnit, PathHelperUnit, PatternUnit, ALoggerUnit;
 
 const
   DefaultMaxRunBytes = 256 * 1024 * 1024;
@@ -169,7 +169,7 @@ var
   Active: array of boolean;
   CurKey, CurVal: array of rawbytestring;
 begin
-  WriteLn('Sorting shard ', Params.ShardIndex, ' externally...');
+  FMTDebugLn('Sorting shard %d externally...', [Params.ShardIndex]);
 
   MaxBytes := Params.MaxRunBytes;
   if MaxBytes <= 0 then
@@ -251,7 +251,7 @@ begin
 
   DeleteTreeRecursive(RunDir);
   SetLength(Arr, 0);
-  WriteLn('Sorting shard ', Params.ShardIndex, ' completed.');
+  FMTDebugLn('Sorting shard %d completed.', [Params.ShardIndex]);
 end;
 
 
