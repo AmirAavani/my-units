@@ -47,6 +47,7 @@ uses
 
 const
   DefaultMaxRunBytes = 256 * 1024 * 1024;
+  LogEveryRecords = 1000000;
 
 function CompareRawBytes(const KeyA, KeyB: rawbytestring): integer;
 var
@@ -164,12 +165,13 @@ var
   Key, Value: rawbytestring;
   Arr: array of TKVSorter;
   Cap, Idx, r, RunCount, Best: integer;
-  RunBytes, MaxBytes: int64;
+  RunBytes, MaxBytes, TotalRead, TotalMerged: int64;
   Readers: array of TDelimitedByteReader;
   Active: array of boolean;
   CurKey, CurVal: array of rawbytestring;
 begin
   WriteLn('Sorting shard ', Params.ShardIndex, ' externally...');
+  Flush(Output);
 
   MaxBytes := Params.MaxRunBytes;
   if MaxBytes <= 0 then
@@ -184,6 +186,8 @@ begin
   Cap := 65536;
   Idx := 0;
   RunBytes := 0;
+  TotalRead := 0;
+  TotalMerged := 0;
 
   while Params.Reader.ReadRawMessageFromShard(Params.ShardIndex, Key, Value) do
   begin
@@ -196,6 +200,7 @@ begin
     Arr[Idx].Key := Key;
     Arr[Idx].Value := Value;
     Inc(Idx);
+    Inc(TotalRead);
     Inc(RunBytes, Length(Key) + Length(Value) + SizeOf(TKVSorter));
 
     if RunBytes >= MaxBytes then
@@ -204,6 +209,13 @@ begin
       Inc(RunCount);
       Idx := 0;
       RunBytes := 0;
+    end;
+
+    if (TotalRead mod LogEveryRecords) = 0 then
+    begin
+      WriteLn('  shard ', Params.ShardIndex, ': read ', TotalRead,
+        ' records (', RunCount, ' runs)');
+      Flush(Output);
     end;
   end;
 
@@ -241,6 +253,14 @@ begin
       Params.Writer.WriteRawMessage(Params.ShardIndex,
         CurKey[Best], CurVal[Best]);
 
+      Inc(TotalMerged);
+      if (TotalMerged mod LogEveryRecords) = 0 then
+      begin
+        WriteLn('  shard ', Params.ShardIndex, ': merged ', TotalMerged,
+          ' records');
+        Flush(Output);
+      end;
+
       Active[Best] :=
         Readers[Best].ReadRawMessageFromShard(0, CurKey[Best], CurVal[Best]);
     end;
@@ -252,6 +272,7 @@ begin
   DeleteTreeRecursive(RunDir);
   SetLength(Arr, 0);
   WriteLn('Sorting shard ', Params.ShardIndex, ' completed.');
+  Flush(Output);
 end;
 
 
