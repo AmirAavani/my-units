@@ -259,7 +259,7 @@ begin
       Inc(TotalMerged);
       if (TotalMerged mod LogEveryRecords) = 0 then
       begin
-        WriteLn(Format('  %s:%d -> merged: %s record',
+        WriteLn(Format('  %s:%d -> merged: %d record',
           [Params.Reader.Pattern.BasePath, Params.ShardIndex, TotalMerged]));
         Flush(Output);
       end;
