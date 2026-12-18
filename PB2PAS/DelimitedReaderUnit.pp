@@ -63,6 +63,8 @@ type
 
     function GetShardReader(Index: integer): TShardReader;
   public
+    property Pattern: TPattern read FPattern;
+
     constructor Create(aPattern: TPattern; ABufferSize: integer = 65536);
     destructor Destroy; override;
 
@@ -79,9 +81,12 @@ type
   generic TDelimitedReader<TMessage: TBaseMessage> = class(TObject)
   private
     FByteReader: TDelimitedByteReader;
+    function GetPattern: TPattern;
     function GetShards: TShardReaders;
     function GetShardReader(Index: integer): TShardReader;
   public
+    property Pattern: TPattern read GetPattern;
+
     constructor Create(aPattern: TPattern; ABufferSize: integer = 65536);
     destructor Destroy; override;
 
@@ -475,6 +480,11 @@ end;
 function TDelimitedReader.GetShards: TShardReaders;
 begin
   Result := FByteReader.Shards;
+end;
+
+function TDelimitedReader.GetPattern: TPattern;
+begin
+  Result := Self.FByteReader.FPattern;
 end;
 
 function TDelimitedReader.GetShardReader(Index: integer): TShardReader;

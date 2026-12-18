@@ -39,7 +39,8 @@ type
     class procedure Sort(Params: TSortingParams); static;
   end;
 
-  function CompareRawBytes(const KeyA, KeyB: rawbytestring): integer;
+function CompareRawBytes(const KeyA, KeyB: rawbytestring): integer;
+
 implementation
 
 uses
@@ -170,7 +171,8 @@ var
   Active: array of boolean;
   CurKey, CurVal: array of rawbytestring;
 begin
-  WriteLn('Sorting shard ', Params.ShardIndex, ' externally...');
+  WriteLn('Sorting %s shard ', Params.Reader.Pattern.BasePath,
+    Params.ShardIndex, ' externally...');
   Flush(Output);
 
   MaxBytes := Params.MaxRunBytes;
