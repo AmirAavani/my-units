@@ -215,9 +215,9 @@ begin
 
     if (TotalRead mod LogEveryRecords) = 0 then
     begin
-      WriteLn(Format('%s:%d  -> read: %d record(%d) runs: ',
+      WriteLn(Format('%s:%d  -> read: %d record(%d merged) runs: %d',
         [Params.Reader.Pattern.BasePath, Params.ShardIndex,
-        TotalRead, RunCount]));
+        TotalRead, TotalMerged, RunCount]));
       Flush(Output);
     end;
   end;
