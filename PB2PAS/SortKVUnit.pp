@@ -215,9 +215,9 @@ begin
 
     if (TotalRead mod LogEveryRecords) = 0 then
     begin
-      WriteLn(Format('%s:%d  -> read: %d record(%d merged) runs: %d',
-        [Params.Reader.Pattern.BasePath, Params.ShardIndex,
-        TotalRead, TotalMerged, RunCount]));
+      WriteLn(Format('%s:%d  -> read: %d record runs: %d',
+        [Params.Reader.Pattern.BasePath, Params.ShardIndex, TotalRead,
+        RunCount]));
       Flush(Output);
     end;
   end;
@@ -259,8 +259,8 @@ begin
       Inc(TotalMerged);
       if (TotalMerged mod LogEveryRecords) = 0 then
       begin
-        WriteLn('  shard ', Params.ShardIndex, ': merged ', TotalMerged,
-          ' records');
+        WriteLn(Format('  %s:%d -> merged: %s record',
+          [Params.Reader.Pattern.BasePath, Params.ShardIndex, TotalMerged]));
         Flush(Output);
       end;
 
@@ -274,8 +274,8 @@ begin
 
   DeleteTreeRecursive(RunDir);
   SetLength(Arr, 0);
-  WriteLn(Format('Sorting %s shard %d completed', [Params.Reader.Pattern.BasePath,
-    Params.ShardIndex]));
+  WriteLn(Format('Sorting %s shard %d completed',
+    [Params.Reader.Pattern.BasePath, Params.ShardIndex]));
   Flush(Output);
 end;
 
