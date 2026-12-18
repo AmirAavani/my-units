@@ -171,8 +171,8 @@ var
   Active: array of boolean;
   CurKey, CurVal: array of rawbytestring;
 begin
-  WriteLn('Sorting %s shard ', Params.Reader.Pattern.BasePath,
-    Params.ShardIndex, ' externally...');
+  WriteLn(Format('Sorting %s shard %d', [Params.Reader.Pattern.BasePath,
+    Params.ShardIndex]));
   Flush(Output);
 
   MaxBytes := Params.MaxRunBytes;
@@ -215,8 +215,9 @@ begin
 
     if (TotalRead mod LogEveryRecords) = 0 then
     begin
-      WriteLn('  shard ', Params.ShardIndex, ': read ', TotalRead,
-        ' records (', RunCount, ' runs)');
+      WriteLn(Format('%s:%d  -> read: %d record(%d) runs: ',
+        [Params.Reader.Pattern.BasePath, Params.ShardIndex,
+        TotalRead, RunCount]));
       Flush(Output);
     end;
   end;
@@ -273,7 +274,8 @@ begin
 
   DeleteTreeRecursive(RunDir);
   SetLength(Arr, 0);
-  WriteLn('Sorting shard ', Params.ShardIndex, ' completed.');
+  WriteLn(Format('Sorting %s shard %d completed', [Params.Reader.Pattern.BasePath,
+    Params.ShardIndex]));
   Flush(Output);
 end;
 
