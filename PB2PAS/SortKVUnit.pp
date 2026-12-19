@@ -50,6 +50,11 @@ const
   DefaultMaxRunBytes = 256 * 1024 * 1024;
   LogEveryRecords = 1000000;
 
+function SortNowStamp: string;
+begin
+  Result := FormatDateTime('yyyy-mm-dd hh:nn:ss', Now);
+end;
+
 function CompareRawBytes(const KeyA, KeyB: rawbytestring): integer;
 var
   i, MinLen: integer;
@@ -171,8 +176,8 @@ var
   Active: array of boolean;
   CurKey, CurVal: array of rawbytestring;
 begin
-  WriteLn(Format('Sorting %s shard %d', [Params.Reader.Pattern.BasePath,
-    Params.ShardIndex]));
+  WriteLn(Format('%s Sorting %s shard %d', [SortNowStamp,
+    Params.Reader.Pattern.BasePath, Params.ShardIndex]));
   Flush(Output);
 
   MaxBytes := Params.MaxRunBytes;
@@ -215,9 +220,9 @@ begin
 
     if (TotalRead mod LogEveryRecords) = 0 then
     begin
-      WriteLn(Format('%s:%d  -> read: %d record runs: %d',
-        [Params.Reader.Pattern.BasePath, Params.ShardIndex, TotalRead,
-        RunCount]));
+      WriteLn(Format('%s %s:%d  -> read: %d record runs: %d',
+        [SortNowStamp, Params.Reader.Pattern.BasePath, Params.ShardIndex,
+        TotalRead, RunCount]));
       Flush(Output);
     end;
   end;
@@ -259,8 +264,9 @@ begin
       Inc(TotalMerged);
       if (TotalMerged mod LogEveryRecords) = 0 then
       begin
-        WriteLn(Format('  %s:%d -> merged: %d record',
-          [Params.Reader.Pattern.BasePath, Params.ShardIndex, TotalMerged]));
+        WriteLn(Format('%s   %s:%d -> merged: %d record',
+          [SortNowStamp, Params.Reader.Pattern.BasePath, Params.ShardIndex,
+          TotalMerged]));
         Flush(Output);
       end;
 
@@ -274,8 +280,8 @@ begin
 
   DeleteTreeRecursive(RunDir);
   SetLength(Arr, 0);
-  WriteLn(Format('Sorting %s shard %d completed',
-    [Params.Reader.Pattern.BasePath, Params.ShardIndex]));
+  WriteLn(Format('%s Sorting %s shard %d completed', [SortNowStamp,
+    Params.Reader.Pattern.BasePath, Params.ShardIndex]));
   Flush(Output);
 end;
 
