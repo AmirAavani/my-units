@@ -13,6 +13,9 @@ function DirExists(const Dirname: AnsiString): Boolean;
 function MustReadFile(const Filename: AnsiString): AnsiString;
 procedure MustReadFile(const Filename: AnsiString; var Result: AnsiString);
 procedure MustCreateDir(const Path: AnsiString);
+function DeleteFile(const FileName: AnsiString): Boolean;
+function RemoveDir(const DirName: AnsiString): Boolean;
+function DeleteDirectoryTree(const Path: AnsiString): Boolean;
 
 implementation
 uses
@@ -68,6 +71,30 @@ begin
   WriteLn('Invalid File type');
   Halt(1);
 
+end;
+
+function DeleteFile(const FileName: AnsiString): Boolean;
+begin
+  if FileSystemLinuxUnit.IsLinuxFile(FileName) then
+    Exit(FileSystemLinuxUnit.DeleteFile(FileName));
+  WriteLn('Invalid File type');
+  Halt(1);
+end;
+
+function RemoveDir(const DirName: AnsiString): Boolean;
+begin
+  if FileSystemLinuxUnit.IsLinuxFile(DirName) then
+    Exit(FileSystemLinuxUnit.RemoveDir(DirName));
+  WriteLn('Invalid File type');
+  Halt(1);
+end;
+
+function DeleteDirectoryTree(const Path: AnsiString): Boolean;
+begin
+  if FileSystemLinuxUnit.IsLinuxFile(Path) then
+    Exit(FileSystemLinuxUnit.DeleteDirectoryTree(Path));
+  WriteLn('Invalid File type');
+  Halt(1);
 end;
 
 end.

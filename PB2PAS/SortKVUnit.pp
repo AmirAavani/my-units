@@ -20,6 +20,7 @@ type
     ShardIndex: integer;
     RunPath: string;
     MaxRunBytes: int64;
+    DeleteTempFiles: Boolean;
   end;
 
   {
@@ -119,31 +120,6 @@ begin
   QuickSortKV(Arr, RightIt + 1, R, CmpKey);
 end;
 
-procedure DeleteTreeRecursive(const Path: string);
-var
-  SR: TSearchRec;
-  Entry: string;
-begin
-  if FindFirst(IncludeTrailingPathDelimiter(Path) + '*', faAnyFile, SR) = 0 then
-  begin
-    repeat
-      if (SR.Name <> '.') and (SR.Name <> '..') then
-      begin
-        Entry := IncludeTrailingPathDelimiter(Path) + SR.Name;
-        if (SR.Attr and faDirectory) <> 0 then
-        begin
-          DeleteTreeRecursive(Entry);
-          RemoveDir(Entry);
-        end
-        else
-          DeleteFile(Entry);
-      end;
-    until FindNext(SR) <> 0;
-    FindClose(SR);
-  end;
-  RemoveDir(Path);
-end;
-
 procedure FlushRun(const RunDir: string; RunIndex: integer;
   Arr: array of TKVSorter; Count: integer; CmpKey: TCompareKeyFunc);
 var
@@ -185,7 +161,7 @@ begin
     MaxBytes := DefaultMaxRunBytes;
 
   RunDir := JoinPath(Params.RunPath, IntToStr(Params.ShardIndex));
-  DeleteTreeRecursive(RunDir);
+  FileSystemUnit.DeleteDirectoryTree(RunDir);
   MustCreateDir(RunDir);
 
   RunCount := 0;
@@ -272,13 +248,22 @@ begin
 
       Active[Best] :=
         Readers[Best].ReadRawMessageFromShard(0, CurKey[Best], CurVal[Best]);
+
+      if (not Active[Best]) and Params.DeleteTempFiles then
+      begin
+        Readers[Best].Free;
+        Readers[Best] := nil;
+        FileSystemUnit.DeleteDirectoryTree(
+          JoinPath(RunDir, Format('run-%.6d@1', [Best])));
+      end;
     end;
 
     for r := 0 to RunCount - 1 do
-      Readers[r].Free;
+      if Readers[r] <> nil then
+        Readers[r].Free;
   end;
 
-  DeleteTreeRecursive(RunDir);
+  FileSystemUnit.DeleteDirectoryTree(RunDir);
   SetLength(Arr, 0);
   WriteLn(Format('%s Sorting %s shard %d completed', [SortNowStamp,
     Params.Reader.Pattern.BasePath, Params.ShardIndex]));

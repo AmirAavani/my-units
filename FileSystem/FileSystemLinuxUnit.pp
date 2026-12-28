@@ -14,6 +14,9 @@ function IsLinuxFile(const Filename: AnsiString): Boolean;
 function FileExists(const FileName: AnsiString): Boolean;
 function DirExists(const DirName: AnsiString): Boolean;
 function MustCreateDir(const Path: AnsiString): Boolean;
+function DeleteFile(const FileName: AnsiString): Boolean;
+function RemoveDir(const DirName: AnsiString): Boolean;
+function DeleteDirectoryTree(const Path: AnsiString): Boolean;
 
 implementation
 
@@ -84,6 +87,47 @@ begin
     end;
 
   SetLength(Parts, 0);
+end;
+
+function DeleteFile(const FileName: AnsiString): Boolean;
+begin
+  Result := SysUtils.DeleteFile(FileName);
+end;
+
+function RemoveDir(const DirName: AnsiString): Boolean;
+begin
+  Result := SysUtils.RemoveDir(DirName);
+end;
+
+function DeleteDirectoryTree(const Path: AnsiString): Boolean;
+var
+  SR: TSearchRec;
+  Entry: AnsiString;
+begin
+  Result := True;
+  if not DirectoryExists(Path) then
+    Exit;
+
+  if FindFirst(IncludeTrailingPathDelimiter(Path) + '*', faAnyFile, SR) = 0 then
+  begin
+    repeat
+      if (SR.Name <> '.') and (SR.Name <> '..') then
+      begin
+        Entry := IncludeTrailingPathDelimiter(Path) + SR.Name;
+        if (SR.Attr and faDirectory) <> 0 then
+        begin
+          if not DeleteDirectoryTree(Entry) then
+            Result := False;
+        end
+        else if not SysUtils.DeleteFile(Entry) then
+          Result := False;
+      end;
+    until FindNext(SR) <> 0;
+    FindClose(SR);
+  end;
+
+  if not SysUtils.RemoveDir(Path) then
+    Result := False;
 end;
 
 end.
