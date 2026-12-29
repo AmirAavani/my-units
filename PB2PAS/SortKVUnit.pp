@@ -9,7 +9,7 @@ uses
 
 type
   { Function type for comparing two keys }
-  TCompareKeyFunc = function(const KeyA, KeyB: rawbytestring): integer;
+  TCompareKeyFunc = function(const KeyA, ValueA, KeyB, ValueB: rawbytestring): integer;
 
   { TSortingParams }
 
@@ -42,6 +42,8 @@ type
 
 function CompareRawBytes(const KeyA, KeyB: rawbytestring): integer;
 
+function KVRecordCompare(const KeyA, ValueA, KeyB, ValueB: rawbytestring): integer;
+
 implementation
 
 uses
@@ -72,6 +74,16 @@ begin
   Result := Length(KeyA) - Length(KeyB);
 end;
 
+function KVRecordCompare(const KeyA, ValueA, KeyB, ValueB: rawbytestring): integer;
+var
+  Res: integer;
+begin
+  Res := CompareRawBytes(KeyA, KeyB);
+  if Res <> 0 then
+    Exit(Res);
+  Result := CompareRawBytes(ValueA, ValueB);
+end;
+
 
 type
   { Internal record to hold a key and the raw value bytes for sorting }
@@ -96,7 +108,7 @@ begin
 
   while Cur <= RightIt do
   begin
-    CmpRes := CmpKey(Arr[Cur].Key, Pivot.Key);
+    CmpRes := CmpKey(Arr[Cur].Key, Arr[Cur].Value, Pivot.Key, Pivot.Value);
     if CmpRes < 0 then
     begin
       Temp := Arr[LeftIt];
@@ -227,7 +239,8 @@ begin
       for r := 0 to RunCount - 1 do
         if Active[r] then
         begin
-          if (Best < 0) or (Params.CompareKey(CurKey[r], CurKey[Best]) < 0) then
+          if (Best < 0) or (Params.CompareKey(CurKey[r], CurVal[r],
+          CurKey[Best], CurVal[Best]) < 0) then
             Best := r;
         end;
 
