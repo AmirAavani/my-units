@@ -140,12 +140,12 @@ type
   size_t = csize_t;
 
 {$IFDEF DARWIN}
-function LZ4_compress_default(src: pointer; srcSize: size_t; dest: pointer;
+function LZ4_compress_default(src: pointer; dest: pointer; srcSize: size_t;
   destCapacity: size_t): integer; cdecl; external 'lz4';
 
 function LZ4_compressBound(size: size_t): size_t; cdecl; external 'lz4';
 {$ELSE}
-function LZ4_compress_default(src: pointer; srcSize: size_t; dest: pointer;
+function LZ4_compress_default(src: pointer; dest: pointer; srcSize: size_t;
   destCapacity: size_t): integer; cdecl; external 'lz4';
 
 function LZ4_compressBound(size: size_t): size_t; cdecl; external 'lz4';
@@ -237,7 +237,7 @@ end;
 
 procedure TPartWriter.OpenNextPart;
 const
-  LZ4Magic: array[0..3] of ansichar = ('L', 'Z', '4', #0);
+  CompressedMagic: array[0..3] of ansichar = ('L', 'Z', '4', 'C');
 begin
   CloseCurrentPart;
   FBytesWritten := 0;
@@ -248,8 +248,8 @@ begin
 
   if Assigned(FOptions) and FOptions.EnableCompression then
   begin
-    FBufferedStream.WriteBuffer(LZ4Magic, SizeOf(LZ4Magic));
-    Inc(FBytesWritten, SizeOf(LZ4Magic));
+    FBufferedStream.WriteBuffer(CompressedMagic, SizeOf(CompressedMagic));
+    Inc(FBytesWritten, SizeOf(CompressedMagic));
   end;
 
   if Assigned(FProtoWriter) then
@@ -337,7 +337,7 @@ begin
   begin
     MaxCompSize := LZ4_compressBound(RawSize);
     EnsureBuffer(FCompBuf, FCompCap, MaxCompSize);
-    CompSize := LZ4_compress_default(FRawBuf, RawSize, FCompBuf, MaxCompSize);
+    CompSize := LZ4_compress_default(FRawBuf, FCompBuf, RawSize, MaxCompSize);
     if CompSize <= 0 then
       Exit(False);
     WritePtr := FCompBuf;
@@ -362,7 +362,10 @@ function TPartWriter.WriteMessage(const AKey: rawbytestring;
 var
   TotalPayloadSize: uint64;
   HeaderBuf: array[0..15] of byte;
+  HeaderBuf2: array[0..15] of byte;
   HeaderLen: integer;
+  Len1, Len2, CompSize, MaxCompSize: integer;
+  MemSrc: TMemoryStream;
 begin
   Result := True;
   if AMessage = nil then Exit(False);
@@ -377,14 +380,37 @@ begin
 
   TotalPayloadSize := FTempStream.Size;
 
-  HeaderLen := WriteVarintToBuf(TotalPayloadSize, HeaderBuf, 0);
-  FBufferedStream.WriteBuffer(HeaderBuf, HeaderLen);
-  FTempStream.WriteToStream;
+  if FOptions.EnableCompression and (TotalPayloadSize > 0) then
+  begin
+    FTempStream.WriteToStream;
+    MemSrc := TMemoryStream(FTempStream.FStream);
+    MemSrc.Position := 0;
+    EnsureBuffer(FRawBuf, FRawCap, integer(TotalPayloadSize));
+    Move(MemSrc.Memory^, FRawBuf^, integer(TotalPayloadSize));
+    MaxCompSize := LZ4_compressBound(integer(TotalPayloadSize));
+    EnsureBuffer(FCompBuf, FCompCap, MaxCompSize);
+    CompSize := LZ4_compress_default(FRawBuf, FCompBuf,
+      integer(TotalPayloadSize), MaxCompSize);
+    if CompSize <= 0 then
+      Exit(False);
+    Len1 := WriteVarintToBuf(TotalPayloadSize, HeaderBuf, 0);
+    Len2 := WriteVarintToBuf(uint64(CompSize), HeaderBuf2, 0);
+    FBufferedStream.WriteBuffer(HeaderBuf, Len1);
+    FBufferedStream.WriteBuffer(HeaderBuf2, Len2);
+    FBufferedStream.WriteBuffer(FCompBuf^, CompSize);
+    Inc(FBytesWritten, Len1 + Len2 + CompSize);
+  end
+  else
+  begin
+    HeaderLen := WriteVarintToBuf(TotalPayloadSize, HeaderBuf, 0);
+    FBufferedStream.WriteBuffer(HeaderBuf, HeaderLen);
+    FTempStream.WriteToStream;
 
-  TMemoryStream(FTempStream.FStream).Position := 0;
-  FBufferedStream.CopyFrom(TMemoryStream(FTempStream.FStream), TotalPayloadSize);
+    TMemoryStream(FTempStream.FStream).Position := 0;
+    FBufferedStream.CopyFrom(TMemoryStream(FTempStream.FStream), TotalPayloadSize);
 
-  Inc(FBytesWritten, HeaderLen + TotalPayloadSize);
+    Inc(FBytesWritten, HeaderLen + TotalPayloadSize);
+  end;
 end;
 
 function TPartWriter.WriteRawMessage(const AKey: rawbytestring;
@@ -392,7 +418,9 @@ function TPartWriter.WriteRawMessage(const AKey: rawbytestring;
 var
   TotalPayloadSize: uint64;
   HeaderBuf: array[0..15] of byte;
+  HeaderBuf2: array[0..15] of byte;
   HeaderLen: integer;
+  Len1, Len2, CompSize, MaxCompSize: integer;
   PayloadBuf: array of byte;
   KeyLen, ValLen, TotalSize, KLen, VLen, Pos: integer;
   KLenVarint, VLenVarint: array[0..9] of byte;
@@ -428,11 +456,29 @@ begin
     Inc(Pos, ValLen);
   end;
   
-  HeaderLen := WriteVarintToBuf(uint64(TotalSize), HeaderBuf, 0);
-  FBufferedStream.WriteBuffer(HeaderBuf, HeaderLen);
-  FBufferedStream.WriteBuffer(PayloadBuf, TotalSize);
+  if FOptions.EnableCompression and (TotalSize > 0) then
+  begin
+    MaxCompSize := LZ4_compressBound(TotalSize);
+    EnsureBuffer(FCompBuf, FCompCap, MaxCompSize);
+    CompSize := LZ4_compress_default(@PayloadBuf[0], FCompBuf, TotalSize,
+      MaxCompSize);
+    if CompSize <= 0 then
+      Exit(False);
+    Len1 := WriteVarintToBuf(uint64(TotalSize), HeaderBuf, 0);
+    Len2 := WriteVarintToBuf(uint64(CompSize), HeaderBuf2, 0);
+    FBufferedStream.WriteBuffer(HeaderBuf, Len1);
+    FBufferedStream.WriteBuffer(HeaderBuf2, Len2);
+    FBufferedStream.WriteBuffer(FCompBuf^, CompSize);
+    Inc(FBytesWritten, Len1 + Len2 + CompSize);
+  end
+  else
+  begin
+    HeaderLen := WriteVarintToBuf(uint64(TotalSize), HeaderBuf, 0);
+    FBufferedStream.WriteBuffer(HeaderBuf, HeaderLen);
+    FBufferedStream.WriteBuffer(PayloadBuf, TotalSize);
 
-  Inc(FBytesWritten, HeaderLen + TotalSize);
+    Inc(FBytesWritten, HeaderLen + TotalSize);
+  end;
 end;
 
 { TPartWriters }

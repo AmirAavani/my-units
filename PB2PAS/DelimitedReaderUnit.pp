@@ -20,7 +20,7 @@ type
     FFileStream: TFileStream;
     FBufferedStream: TReadBufStream;
     FBufferSize: integer;
-    FFileCompressed: boolean;
+    FFileFormat: (ffPlain, ffLegacyMagic, ffCompressed);
 
     FCompBuf: pbyte;
     FCompCap: integer;
@@ -120,7 +120,7 @@ begin
   FShardIndex := AShardIndex;
   FShardPath := IncludeTrailingPathDelimiter(AShardPath);
   FBufferSize := ABufferSize;
-  FFileCompressed := False;
+  FFileFormat := ffPlain;
   FCompBuf := nil;
   FCompCap := 0;
   FDecompBuf := nil;
@@ -204,7 +204,7 @@ var
   BytesRead: integer;
 begin
   CloseCurrentFile;
-  FFileCompressed := False;
+  FFileFormat := ffPlain;
 
   if FCurrentFileIndex >= FFiles.Count then
     Exit(False);
@@ -214,13 +214,17 @@ begin
 
   BytesRead := FFileStream.Read(Magic[0], SizeOf(Magic));
   if (BytesRead = SizeOf(Magic)) and (Magic[0] = 'L') and (Magic[1] = 'Z') and
-    (Magic[2] = '4') and (Magic[3] = #0) then
+    (Magic[2] = '4') and ((Magic[3] = #0) or (Magic[3] = 'C')) then
   begin
-    FFileCompressed := True;
+    if Magic[3] = 'C' then
+      FFileFormat := ffCompressed
+    else
+      FFileFormat := ffLegacyMagic;
   end
   else
   begin
     FFileStream.Position := 0;
+    FFileFormat := ffPlain;
   end;
 
   FBufferedStream := TReadBufStream.Create(FFileStream, FBufferSize);
@@ -238,7 +242,7 @@ begin
   if Assigned(FFileStream) then
     FreeAndNil(FFileStream);
 
-  FFileCompressed := False;
+  FFileFormat := ffPlain;
 end;
 
 function TShardReader.ReadVarint(out Value: uint64): boolean;
@@ -283,10 +287,12 @@ function TShardReader.ReadRawMessage(out AKey: rawbytestring;
   out ARawValue: rawbytestring): boolean;
 var
   WrapperSize, FieldLen: uint64;
+  RawPayloadSize, CompPayloadSize: uint64;
   TagInfo: uint64;
   B, FB: byte;
   Shift, FS: integer;
   Val, FLen: uint64;
+  DecompSize: integer;
 begin
   AKey := '';
   ARawValue := '';
@@ -300,21 +306,53 @@ begin
         Exit(False);
     end;
 
-    if ReadVarint(WrapperSize) then
-      Break
+    if FFileFormat = ffCompressed then
+    begin
+      if ReadVarint(RawPayloadSize) then
+        Break
+      else
+        CloseCurrentFile;
+    end
     else
-      CloseCurrentFile;
+      if ReadVarint(WrapperSize) then
+        Break
+      else
+        CloseCurrentFile;
   end;
 
   FWrapperStream.Clear;
-  if WrapperSize > 0 then
+  if FFileFormat = ffCompressed then
   begin
-    FWrapperStream.SetSize(WrapperSize);
-    if FBufferedStream.Read(FWrapperStream.Memory^, WrapperSize) < WrapperSize then
+    if not ReadVarint(CompPayloadSize) then
       raise EStreamException.Create(
-        Format('Unexpected EOF while reading wrapper payload: %d', [WrapperSize]));
+        'Unexpected EOF while reading compressed payload size');
+    if CompPayloadSize > 0 then
+    begin
+      EnsureBuffer(FCompBuf, FCompCap, integer(CompPayloadSize));
+      if FBufferedStream.Read(FCompBuf^, integer(CompPayloadSize)) <
+        integer(CompPayloadSize) then
+        raise EStreamException.Create(
+          'Unexpected EOF while reading compressed payload');
+      if not DecompressFrame(FCompBuf, integer(CompPayloadSize), DecompSize) then
+        raise EStreamException.Create('LZ4 decompression failed');
+      if DecompSize <> integer(RawPayloadSize) then
+        raise EStreamException.Create('Decompressed size mismatch');
+      FWrapperStream.SetSize(DecompSize);
+      Move(FDecompBuf^, FWrapperStream.Memory^, DecompSize);
+    end;
+    FWrapperStream.Position := 0;
+  end
+  else
+  begin
+    if WrapperSize > 0 then
+    begin
+      FWrapperStream.SetSize(WrapperSize);
+      if FBufferedStream.Read(FWrapperStream.Memory^, WrapperSize) < WrapperSize then
+        raise EStreamException.Create(
+          Format('Unexpected EOF while reading wrapper payload: %d', [WrapperSize]));
+    end;
+    FWrapperStream.Position := 0;
   end;
-  FWrapperStream.Position := 0;
 
   while FWrapperStream.Position < FWrapperStream.Size do
   begin
