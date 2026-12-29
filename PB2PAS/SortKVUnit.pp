@@ -21,6 +21,7 @@ type
     RunPath: string;
     MaxRunBytes: int64;
     DeleteTempFiles: Boolean;
+    RunStamp: string;
   end;
 
   {
@@ -133,7 +134,8 @@ begin
 end;
 
 procedure FlushRun(const RunDir: string; RunIndex: integer;
-  Arr: array of TKVSorter; Count: integer; CmpKey: TCompareKeyFunc);
+  Arr: array of TKVSorter; Count: integer; CmpKey: TCompareKeyFunc;
+  AStamp: string);
 var
   i: integer;
   W: TDelimitedByteWriter;
@@ -144,7 +146,7 @@ begin
   QuickSortKV(Arr, 0, Count - 1, CmpKey);
 
   W := TDelimitedByteWriter.Create(
-    JoinPath(RunDir, Format('run-%.6d@1', [RunIndex])));
+    JoinPath(RunDir, Format('run-%.6d@1', [RunIndex])), nil, AStamp);
   try
     for i := 0 to Count - 1 do
       W.WriteRawMessage(0, Arr[i].Key, Arr[i].Value);
@@ -200,7 +202,7 @@ begin
 
     if RunBytes >= MaxBytes then
     begin
-      FlushRun(RunDir, RunCount, Arr, Idx, Params.CompareKey);
+      FlushRun(RunDir, RunCount, Arr, Idx, Params.CompareKey, Params.RunStamp);
       Inc(RunCount);
       Idx := 0;
       RunBytes := 0;
@@ -215,7 +217,7 @@ begin
     end;
   end;
 
-  FlushRun(RunDir, RunCount, Arr, Idx, Params.CompareKey);
+  FlushRun(RunDir, RunCount, Arr, Idx, Params.CompareKey, Params.RunStamp);
   if Idx > 0 then
     Inc(RunCount);
 
@@ -288,6 +290,9 @@ class procedure TDelimitedSorter.Sort(Params: TSortingParams);
 var
   ShardIndex: integer;
 begin
+  if Params.RunStamp = '' then
+    Params.RunStamp := FormatDateTime('yyyymmddhhnnss', Now);
+
   if Params.ShardIndex <> -1 then
   begin
     SortOneShard(Params);

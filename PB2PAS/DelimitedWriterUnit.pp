@@ -105,8 +105,10 @@ type
     FOptions: TOptions;
     FShards: TShardWriters;
   public
-    constructor Create(aPattern: TPattern; Options: TOptions = nil);
-    constructor Create(const aPattern: string; Options: TOptions = nil);
+    constructor Create(aPattern: TPattern; Options: TOptions = nil;
+      const AStamp: string = '');
+    constructor Create(const aPattern: string; Options: TOptions = nil;
+      const AStamp: string = '');
     destructor Destroy; override;
 
     function GetShardWriters: specialize TObjectList<TShardWriter>;
@@ -339,7 +341,7 @@ begin
     EnsureBuffer(FCompBuf, FCompCap, MaxCompSize);
     CompSize := LZ4_compress_default(FRawBuf, FCompBuf, RawSize, MaxCompSize);
     if CompSize <= 0 then
-      Exit(False);
+      raise EStreamException.Create('LZ4 compression failed for message payload');
     WritePtr := FCompBuf;
     WriteLen := CompSize;
   end
@@ -392,7 +394,7 @@ begin
     CompSize := LZ4_compress_default(FRawBuf, FCompBuf,
       integer(TotalPayloadSize), MaxCompSize);
     if CompSize <= 0 then
-      Exit(False);
+      raise EStreamException.Create('LZ4 compression failed for keyed message');
     Len1 := WriteVarintToBuf(TotalPayloadSize, HeaderBuf, 0);
     Len2 := WriteVarintToBuf(uint64(CompSize), HeaderBuf2, 0);
     FBufferedStream.WriteBuffer(HeaderBuf, Len1);
@@ -463,7 +465,7 @@ begin
     CompSize := LZ4_compress_default(@PayloadBuf[0], FCompBuf, TotalSize,
       MaxCompSize);
     if CompSize <= 0 then
-      Exit(False);
+      raise EStreamException.Create('LZ4 compression failed for raw record');
     Len1 := WriteVarintToBuf(uint64(TotalSize), HeaderBuf, 0);
     Len2 := WriteVarintToBuf(uint64(CompSize), HeaderBuf2, 0);
     FBufferedStream.WriteBuffer(HeaderBuf, Len1);
@@ -559,14 +561,20 @@ end;
 { TDelimitedByteWriter }
 
 constructor TDelimitedByteWriter.Create(aPattern: TPattern;
-  Options: TOptions);
+  Options: TOptions; const AStamp: string);
 var
   i: integer;
+  RunStamp: string;
 begin
   inherited Create;
 
   if Options = nil then
     Options := TOptions.Default;
+
+  if AStamp <> '' then
+    RunStamp := AStamp
+  else
+    RunStamp := FormatDateTime('yyyymmddhhnnss', Now);
 
   FPattern := aPattern;
   FOptions := Options;
@@ -574,16 +582,17 @@ begin
   FShards.Capacity := FPattern.NumShards;
 
   for i := 0 to FPattern.NumShards - 1 do
-    FShards.Add(TShardWriter.Create(i, FPattern.GetShardPath(i), '0', Options));
+    FShards.Add(TShardWriter.Create(i, FPattern.GetShardPath(i), RunStamp,
+      Options));
 end;
 
 constructor TDelimitedByteWriter.Create(const aPattern: string;
-  Options: TOptions);
+  Options: TOptions; const AStamp: string);
 var
   p: TPattern;
 begin
   p := TPattern.Create(aPattern);
-  Create(p, Options);
+  Create(p, Options, AStamp);
 end;
 
 destructor TDelimitedByteWriter.Destroy;

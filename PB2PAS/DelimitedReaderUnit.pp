@@ -108,6 +108,21 @@ function LZ4_decompress_safe(src: pointer; dst: pointer; compressedSize: integer
 
 implementation
 
+function PartStampFromName(const AName: string): string;
+var
+  Rest: string;
+  P: integer;
+begin
+  Result := '';
+  if Copy(AName, 1, 5) = 'part-' then
+  begin
+    Rest := Copy(AName, 6, MaxInt);
+    P := Pos('-', Rest);
+    if P > 1 then
+      Result := Copy(Rest, 1, P - 1);
+  end;
+end;
+
 { TShardReader }
 
 constructor TShardReader.Create(AShardIndex: integer; const AShardPath: string;
@@ -115,6 +130,9 @@ constructor TShardReader.Create(AShardIndex: integer; const AShardPath: string;
 var
   SR: TSearchRec;
   SearchPath: string;
+  Stamps: TStringList;
+  MaxStamp: string;
+  i, MaxIdx, Excluded: integer;
 begin
   inherited Create;
   FShardIndex := AShardIndex;
@@ -128,13 +146,50 @@ begin
   FFiles := TStringList.Create;
   FCurrentFileIndex := 0;
 
-  SearchPath := FShardPath + 'part-*.pb';
-  if FindFirst(SearchPath, faAnyFile - faDirectory, SR) = 0 then
-  begin
-    repeat
-      FFiles.Add(FShardPath + SR.Name);
-    until FindNext(SR) <> 0;
-    FindClose(SR);
+  Stamps := TStringList.Create;
+  try
+    SearchPath := FShardPath + 'part-*.pb';
+    if FindFirst(SearchPath, faAnyFile - faDirectory, SR) = 0 then
+    begin
+      repeat
+        FFiles.Add(FShardPath + SR.Name);
+        Stamps.Add(PartStampFromName(SR.Name));
+      until FindNext(SR) <> 0;
+      FindClose(SR);
+    end;
+
+    if FFiles.Count > 0 then
+    begin
+      MaxIdx := -1;
+      MaxStamp := '';
+      for i := 0 to Stamps.Count - 1 do
+        if (MaxIdx < 0) or (Stamps[i] > MaxStamp) then
+        begin
+          MaxStamp := Stamps[i];
+          MaxIdx := i;
+        end;
+      Excluded := 0;
+      for i := 0 to Stamps.Count - 1 do
+        if Stamps[i] <> MaxStamp then
+          Inc(Excluded);
+      if Excluded > 0 then
+      begin
+        WriteLn(Format(
+          '%s Warning: %s holds %d part file(s) from other generations; reading timestamp %s only',
+          [FormatDateTime('yyyy-mm-dd hh:nn:ss', Now), FShardPath, Excluded,
+           MaxStamp]));
+        Flush(Output);
+      end;
+      i := FFiles.Count - 1;
+      while i >= 0 do
+      begin
+        if Stamps[i] <> MaxStamp then
+          FFiles.Delete(i);
+        Dec(i);
+      end;
+    end;
+  finally
+    Stamps.Free;
   end;
 
   FFiles.Sort;
